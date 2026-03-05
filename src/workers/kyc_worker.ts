@@ -14,6 +14,18 @@ let captureTimer = 0;
 let previousBoundingBox: { x: number, y: number, width: number, height: number } | null = null;
 let forceNextCapture = false;
 
+// Patch atob/btoa onto TF.js's internal env().global object.
+// TF.js uses `env().global.atob` (NOT globalThis.atob) to decode base64 model params.
+// In Vite module workers, env().global may lack atob even though self.atob exists.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const tfGlobal = (tf.env() as any).global;
+if (tfGlobal && typeof tfGlobal.atob !== 'function') {
+    tfGlobal.atob = self.atob.bind(self);
+}
+if (tfGlobal && typeof tfGlobal.btoa !== 'function') {
+    tfGlobal.btoa = self.btoa.bind(self);
+}
+
 async function initModels() {
     console.log("[Worker] Initializing models...");
     try {
@@ -71,10 +83,10 @@ async function initModels() {
 
         try {
             console.log("[Worker] Loading OpenCV.js...");
-            const response = await fetch('https://docs.opencv.org/4.8.0/opencv.js');
+            const response = await fetch('/opencv.js');
             const text = await response.text();
             (0, eval)(text);
-            
+
             if (typeof (self as any).cv === 'function') {
                 cv = await (self as any).cv();
             } else if ((self as any).cv instanceof Promise) {
@@ -82,7 +94,7 @@ async function initModels() {
             } else {
                 cv = (self as any).cv;
             }
-            
+
             if (cv && cv.getPerspectiveTransform === undefined) {
                 await new Promise(resolve => {
                     cv.onRuntimeInitialized = resolve;
@@ -99,7 +111,7 @@ async function initModels() {
 }
 initModels();
 
-function getLaplacianVariance(data: Uint8ClampedArray, width: number, height: number, box?: {x: number, y: number, w: number, h: number}): number {
+function getLaplacianVariance(data: Uint8ClampedArray, width: number, height: number, box?: { x: number, y: number, w: number, h: number }): number {
     let startX, startY, cropW, cropH;
     if (box) {
         startX = Math.max(0, Math.floor(box.x));
@@ -136,19 +148,19 @@ function getLaplacianVariance(data: Uint8ClampedArray, width: number, height: nu
     return (sqSum / count) - (mean * mean);
 }
 
-function findIDCardBoundingBox(data: Uint8ClampedArray, width: number, height: number, faceBox?: {x: number, y: number, w: number, h: number} | null) {
+function findIDCardBoundingBox(data: Uint8ClampedArray, width: number, height: number, faceBox?: { x: number, y: number, w: number, h: number } | null) {
     const scale = 4;
     const w = Math.floor(width / scale);
     const h = Math.floor(height / scale);
     const gray = new Uint8Array(w * h);
-    
+
     for (let y = 0; y < h; y++) {
         for (let x = 0; x < w; x++) {
             const srcIdx = ((y * scale) * width + (x * scale)) * 4;
             gray[y * w + x] = 0.299 * data[srcIdx] + 0.587 * data[srcIdx + 1] + 0.114 * data[srcIdx + 2];
         }
     }
-    
+
     const edges = new Uint8Array(w * h);
     const fx1 = faceBox ? Math.floor(faceBox.x / scale) : -1;
     const fy1 = faceBox ? Math.floor(faceBox.y / scale) : -1;
@@ -161,10 +173,10 @@ function findIDCardBoundingBox(data: Uint8ClampedArray, width: number, height: n
                 continue; // Ignore edges inside the face
             }
             const gx = -gray[(y - 1) * w + (x - 1)] + gray[(y - 1) * w + (x + 1)]
-                       -2 * gray[y * w + (x - 1)] + 2 * gray[y * w + (x + 1)]
-                       -gray[(y + 1) * w + (x - 1)] + gray[(y + 1) * w + (x + 1)];
+                - 2 * gray[y * w + (x - 1)] + 2 * gray[y * w + (x + 1)]
+                - gray[(y + 1) * w + (x - 1)] + gray[(y + 1) * w + (x + 1)];
             const gy = -gray[(y - 1) * w + (x - 1)] - 2 * gray[(y - 1) * w + x] - gray[(y - 1) * w + (x + 1)]
-                       +gray[(y + 1) * w + (x - 1)] + 2 * gray[(y + 1) * w + x] + gray[(y + 1) * w + (x + 1)];
+                + gray[(y + 1) * w + (x - 1)] + 2 * gray[(y + 1) * w + x] + gray[(y + 1) * w + (x + 1)];
             const mag = Math.abs(gx) + Math.abs(gy);
             if (mag > 100) {
                 edges[y * w + x] = 1;
@@ -241,7 +253,7 @@ function findIDCardBoundingBox(data: Uint8ClampedArray, width: number, height: n
     };
 }
 
-async function captureImage(frameData: Uint8ClampedArray, width: number, height: number, box?: {x: number, y: number, width: number, height: number}): Promise<string> {
+async function captureImage(frameData: Uint8ClampedArray, width: number, height: number, box?: { x: number, y: number, width: number, height: number }): Promise<string> {
     let cropX = 0, cropY = 0, cropW = width, cropH = height;
     if (box) {
         cropX = Math.max(0, Math.floor(box.x));
@@ -250,18 +262,18 @@ async function captureImage(frameData: Uint8ClampedArray, width: number, height:
         cropH = Math.min(height - cropY, Math.floor(box.height));
     }
     console.log(`[Worker] Capturing high-res WebP image (${cropW}x${cropH})...`);
-    
+
     const canvas = new OffscreenCanvas(cropW, cropH);
     const ctx = canvas.getContext('2d');
     if (!ctx) return '';
-    
+
     const tempCanvas = new OffscreenCanvas(width, height);
     const tempCtx = tempCanvas.getContext('2d');
     if (!tempCtx) return '';
     tempCtx.putImageData(new ImageData(new Uint8ClampedArray(frameData), width, height), 0, 0);
-    
+
     ctx.drawImage(tempCanvas, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
-    
+
     const blob = await canvas.convertToBlob({ type: "image/webp", quality: 1.0 });
     return new Promise((resolve) => {
         const reader = new FileReader();
@@ -288,7 +300,7 @@ async function captureWarpedImage(imageData: ImageData): Promise<string> {
 
 function processIDCardOpenCV(frameData: Uint8ClampedArray, width: number, height: number, yoloBox: any) {
     if (!cv) return null;
-    
+
     let src: any = null;
     let roi: any = null;
     let gray: any = null;
@@ -297,53 +309,53 @@ function processIDCardOpenCV(frameData: Uint8ClampedArray, width: number, height
     let contours: any = null;
     let hierarchy: any = null;
     let warped: any = null;
-    
+
     try {
         src = cv.matFromImageData(new ImageData(new Uint8ClampedArray(frameData), width, height));
-        
+
         // 1. Calculate ROI with 15% padding
         const padX = yoloBox.width * 0.15;
         const padY = yoloBox.height * 0.15;
-        
+
         const rx = Math.max(0, Math.floor(yoloBox.x - padX));
         const ry = Math.max(0, Math.floor(yoloBox.y - padY));
         const rw = Math.min(width - rx, Math.floor(yoloBox.width + padX * 2));
         const rh = Math.min(height - ry, Math.floor(yoloBox.height + padY * 2));
-        
+
         const rect = new cv.Rect(rx, ry, rw, rh);
         roi = src.roi(rect);
-        
+
         // 2. Preprocess
         gray = new cv.Mat();
         cv.cvtColor(roi, gray, cv.COLOR_RGBA2GRAY);
-        
+
         blurred = new cv.Mat();
         cv.GaussianBlur(gray, blurred, new cv.Size(5, 5), 0);
-        
+
         edges = new cv.Mat();
         cv.Canny(blurred, edges, 75, 200);
-        
+
         // 3. Find Contours
         contours = new cv.MatVector();
         hierarchy = new cv.Mat();
         cv.findContours(edges, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
-        
+
         // 4. Find the largest 4-point contour (using convex hull to ignore fingers)
         let maxArea = 0;
         let bestApprox = new cv.Mat();
         let found = false;
-        
+
         for (let i = 0; i < contours.size(); ++i) {
             const cnt = contours.get(i);
             const area = cv.contourArea(cnt);
             if (area > maxArea && area > (rw * rh * 0.2)) { // At least 20% of ROI
                 const hull = new cv.Mat();
                 cv.convexHull(cnt, hull, false, true); // Wrap around fingers
-                
+
                 const peri = cv.arcLength(hull, true);
                 const approx = new cv.Mat();
                 cv.approxPolyDP(hull, approx, 0.04 * peri, true); // Increased epsilon to 0.04 for robustness
-                
+
                 if (approx.rows === 4) {
                     maxArea = area;
                     if (found) bestApprox.delete();
@@ -356,76 +368,76 @@ function processIDCardOpenCV(frameData: Uint8ClampedArray, width: number, height
             }
             cnt.delete();
         }
-        
+
         if (found) {
             // We have 4 corners!
             const pts = [];
             for (let i = 0; i < 4; i++) {
                 pts.push({ x: bestApprox.data32S[i * 2], y: bestApprox.data32S[i * 2 + 1] });
             }
-            
+
             // Sort by sum (TL has smallest sum, BR has largest sum)
             pts.sort((a, b) => (a.x + a.y) - (b.x + b.y));
             const tl = pts[0];
             const br = pts[3];
-            
+
             // Sort remaining two by difference (TR has smallest diff, BL has largest diff)
             const rem = [pts[1], pts[2]];
             rem.sort((a, b) => (a.y - a.x) - (b.y - b.x));
             const tr = rem[0];
             const bl = rem[1];
-            
+
             const widthA = Math.hypot(br.x - bl.x, br.y - bl.y);
             const widthB = Math.hypot(tr.x - tl.x, tr.y - tl.y);
             const maxWidth = Math.max(widthA, widthB);
-            
+
             const heightA = Math.hypot(tr.x - br.x, tr.y - br.y);
             const heightB = Math.hypot(tl.x - bl.x, tl.y - bl.y);
             const maxHeight = Math.max(heightA, heightB);
-            
+
             const ratio = maxWidth / maxHeight;
             const isHorizontal = Math.abs(ratio - 1.58) < 0.3;
-            const isVertical = Math.abs((1/ratio) - 1.58) < 0.3;
-            
+            const isVertical = Math.abs((1 / ratio) - 1.58) < 0.3;
+
             if (isHorizontal || isVertical) {
                 const finalW = isHorizontal ? 856 : 540;
                 const finalH = isHorizontal ? 540 : 856;
-                
+
                 const srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, [tl.x, tl.y, tr.x, tr.y, br.x, br.y, bl.x, bl.y]);
                 const dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, finalW, 0, finalW, finalH, 0, finalH]);
-                
+
                 const M = cv.getPerspectiveTransform(srcTri, dstTri);
                 warped = new cv.Mat();
                 const dsize = new cv.Size(finalW, finalH);
                 cv.warpPerspective(roi, warped, M, dsize, cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar());
-                
+
                 const imgData = new ImageData(new Uint8ClampedArray(warped.data), finalW, finalH);
-                
+
                 const minX = Math.min(tl.x, tr.x, bl.x, br.x) + rx;
                 const minY = Math.min(tl.y, tr.y, bl.y, br.y) + ry;
                 const maxX = Math.max(tl.x, tr.x, bl.x, br.x) + rx;
                 const maxY = Math.max(tl.y, tr.y, bl.y, br.y) + ry;
-                
+
                 // Add 2% padding to ensure it's strictly around the outer edges
                 const padW = (maxX - minX) * 0.02;
                 const padH = (maxY - minY) * 0.02;
-                
+
                 const tightBox = {
                     x: minX - padW,
                     y: minY - padH,
                     width: (maxX - minX) + padW * 2,
                     height: (maxY - minY) + padH * 2
                 };
-                
+
                 srcTri.delete(); dstTri.delete(); M.delete(); bestApprox.delete();
-                
+
                 return { imgData, isStable: true, tightBox };
             }
             bestApprox.delete();
         }
-        
+
         return { imgData: null, isStable: false };
-        
+
     } catch (err) {
         console.error("[Worker] OpenCV Processing Error:", err);
         return { imgData: null, isStable: false };
@@ -554,7 +566,7 @@ self.onmessage = async (e: MessageEvent) => {
                     const h = (boxesData[debugShape[2]! * 3 + maxIdx] / 640) * height;
 
                     // Expand the bounding box slightly to ensure it captures the outer edges
-                    const expandFactor = 1.02; 
+                    const expandFactor = 1.02;
                     const adjW = w * expandFactor;
                     const adjH = h * expandFactor;
 
@@ -586,7 +598,7 @@ self.onmessage = async (e: MessageEvent) => {
                         if (warpedImageData) {
                             // Even with OpenCV, we must verify the crop isn't blurry
                             const variance = getLaplacianVariance(frameData, width, height, { x: boundingBox.x, y: boundingBox.y, w: boundingBox.width, h: boundingBox.height });
-                            
+
                             // Check bounding box stability
                             let isStableBox = true;
                             if (previousBoundingBox) {
@@ -616,7 +628,7 @@ self.onmessage = async (e: MessageEvent) => {
                         } else {
                             // Fallback to Laplacian variance if OpenCV fails to find perfect corners
                             const variance = getLaplacianVariance(frameData, width, height, { x: boundingBox.x, y: boundingBox.y, w: boundingBox.width, h: boundingBox.height });
-                            
+
                             // Check bounding box stability
                             let isStableBox = true;
                             if (previousBoundingBox) {
@@ -678,7 +690,7 @@ self.onmessage = async (e: MessageEvent) => {
             }
 
             const box = findIDCardBoundingBox(frameData, width, height, faceBox);
-            
+
             if (!box) {
                 if (faceBox) {
                     feedback = "Face detected. Please show only the ID card.";
@@ -693,9 +705,9 @@ self.onmessage = async (e: MessageEvent) => {
                 const ratio = box.width / box.height;
                 const isHorizontal = Math.abs(ratio - 1.58) < 0.5;
                 const isVertical = Math.abs(ratio - 0.63) < 0.5;
-                
+
                 const isCutOff = box.x <= 0 || box.y <= 0 || (box.x + box.width) >= width || (box.y + box.height) >= height;
-                
+
                 if (isCutOff && (box.width > width * 0.9 || box.height > height * 0.9)) {
                     feedback = "Center the ID in the frame.";
                     captureTimer = 0;
@@ -706,7 +718,7 @@ self.onmessage = async (e: MessageEvent) => {
                     isReady = false;
                 } else {
                     const variance = getLaplacianVariance(frameData, width, height, { x: box.x, y: box.y, w: box.width, h: box.height });
-                    
+
                     if (variance < 80) {
                         feedback = "ID is blurry. Hold steady.";
                         isReady = false;
